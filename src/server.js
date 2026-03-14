@@ -10,70 +10,64 @@ const io = new Server(server, {
 });
 
 app.use(express.json());
+app.use((req, res, next) => {
+  res.header('Access-Control-Allow-Origin', '*');
+  res.header('Access-Control-Allow-Headers', 'Content-Type');
+  res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
 
-// In-memory storage
-const users = new Map();       // phoneNumber -> { name, socketId, inCall, passwordHash }
-const rooms = new Map();       // roomId -> Set of socketIds
-const messages = [];           // broadcast message history
+const users = new Map();
+const rooms = new Map();
 
-// ── REST: set password ──
+app.get('/health', (req, res) => res.json({ status: 'ok' }));
+
 app.post('/api/set-password', async (req, res) => {
   const { phoneNumber, password } = req.body;
+  if (!phoneNumber || !password) return res.json({ success: false });
   const hash = await bcrypt.hash(password, 10);
-  const user = users.get(phoneNumber);
-  if (user) user.passwordHash = hash;
-  else users.set(phoneNumber, { name: '', socketId: null, inCall: false, passwordHash: hash });
+  const user = users.get(phoneNumber) || {};
+  user.passwordHash = hash;
+  users.set(phoneNumber, user);
   res.json({ success: true });
 });
 
-// ── REST: verify password ──
 app.post('/api/verify-password', async (req, res) => {
   const { phoneNumber, password } = req.body;
+  if (!phoneNumber || !password) return res.json({ success: false });
   const user = users.get(phoneNumber);
   if (!user || !user.passwordHash) return res.json({ success: false });
   const ok = await bcrypt.compare(password, user.passwordHash);
-  res.json({ success: ok, name: user.name });
+  res.json({ success: ok, name: user.name || '' });
 });
 
-// ── SOCKET ──
 io.on('connection', (socket) => {
 
-  // Register user
   socket.on('user:register', ({ phoneNumber, name }) => {
-    const existing = users.get(phoneNumber);
-    users.set(phoneNumber, {
-      name,
-      socketId: socket.id,
-      inCall: false,
-      passwordHash: existing?.passwordHash || null
-    });
+    const existing = users.get(phoneNumber) || {};
+    users.set(phoneNumber, { ...existing, name, socketId: socket.id, inCall: false });
     socket.data.phoneNumber = phoneNumber;
     socket.emit('user:registered', { success: true });
     broadcastUsers();
   });
 
-  // Update name
   socket.on('user:update-name', ({ phoneNumber, name }) => {
-    const user = users.get(phoneNumber);
-    if (user) { user.name = name; socket.emit('user:name-updated', { name }); broadcastUsers(); }
+    const u = users.get(phoneNumber);
+    if (u) { u.name = name; socket.emit('user:name-updated', { name }); broadcastUsers(); }
   });
 
-  // ── 1-to-1 CALL ──
   socket.on('call:initiate', ({ targetNumber, callerNumber, callerName }) => {
     const target = users.get(targetNumber);
-    if (!target || !target.socketId) return socket.emit('call:error', { message: 'User not online' });
-    if (target.inCall) return socket.emit('call:error', { message: 'User is already in a call' });
-    io.to(target.socketId).emit('call:incoming', {
-      callerNumber, callerName,
-      callerSocketId: socket.id,
-      isGroup: false
-    });
+    if (!target?.socketId) return socket.emit('call:error', { message: 'User not online' });
+    if (target.inCall) return socket.emit('call:error', { message: 'User is in a call' });
+    io.to(target.socketId).emit('call:incoming', { callerNumber, callerName, callerSocketId: socket.id, isGroup: false });
   });
 
   socket.on('call:accept', ({ callerSocketId }) => {
     io.to(callerSocketId).emit('call:accepted', { answererSocketId: socket.id });
     setInCall(socket.data.phoneNumber, true);
-    const callerNum = [...users.entries()].find(([,v]) => v.socketId === callerSocketId)?.[0];
+    const callerNum = findNumBySocketId(callerSocketId);
     if (callerNum) setInCall(callerNum, true);
     broadcastUsers();
   });
@@ -85,26 +79,22 @@ io.on('connection', (socket) => {
   socket.on('call:end', ({ targetSocketId }) => {
     io.to(targetSocketId).emit('call:ended');
     setInCall(socket.data.phoneNumber, false);
-    const targetNum = [...users.entries()].find(([,v]) => v.socketId === targetSocketId)?.[0];
-    if (targetNum) setInCall(targetNum, false);
+    const num = findNumBySocketId(targetSocketId);
+    if (num) setInCall(num, false);
     broadcastUsers();
   });
 
-  // ── GROUP CALL ──
   socket.on('group:create', ({ roomId, creatorNumber, inviteNumbers }) => {
     rooms.set(roomId, new Set([socket.id]));
     setInCall(creatorNumber, true);
     inviteNumbers.forEach(num => {
       const u = users.get(num);
-      if (u && u.socketId) {
-        io.to(u.socketId).emit('call:incoming', {
-          callerNumber: creatorNumber,
-          callerName: users.get(creatorNumber)?.name || creatorNumber,
-          callerSocketId: socket.id,
-          roomId, isGroup: true,
-          totalInvited: inviteNumbers.length
-        });
-      }
+      if (u?.socketId) io.to(u.socketId).emit('call:incoming', {
+        callerNumber: creatorNumber,
+        callerName: users.get(creatorNumber)?.name || creatorNumber,
+        callerSocketId: socket.id, roomId, isGroup: true,
+        totalInvited: inviteNumbers.length
+      });
     });
     broadcastUsers();
   });
@@ -115,17 +105,14 @@ io.on('connection', (socket) => {
     room.add(socket.id);
     setInCall(phoneNumber, true);
     const participants = [...room].map(sid => {
-      const num = [...users.entries()].find(([,v]) => v.socketId === sid)?.[0];
+      const num = findNumBySocketId(sid);
       return { socketId: sid, phoneNumber: num, name: users.get(num)?.name };
     });
     socket.emit('group:participants', { participants });
     room.forEach(sid => {
-      if (sid !== socket.id) {
-        io.to(sid).emit('group:user-joined', {
-          socketId: socket.id, phoneNumber,
-          name: users.get(phoneNumber)?.name
-        });
-      }
+      if (sid !== socket.id) io.to(sid).emit('group:user-joined', {
+        socketId: socket.id, phoneNumber, name: users.get(phoneNumber)?.name
+      });
     });
     broadcastUsers();
   });
@@ -140,22 +127,16 @@ io.on('connection', (socket) => {
     broadcastUsers();
   });
 
-  // ── VIDEO CALL ──
   socket.on('webrtc:video-call', ({ targetNumber, callerNumber, callerName, sdp }) => {
     const target = users.get(targetNumber);
-    if (!target || !target.socketId) return socket.emit('call:error', { message: 'User not online' });
-    io.to(target.socketId).emit('webrtc:video-incoming', {
-      callerNumber, callerName,
-      callerSocketId: socket.id,
-      sdp
-    });
+    if (!target?.socketId) return socket.emit('call:error', { message: 'User not online' });
+    io.to(target.socketId).emit('webrtc:video-incoming', { callerNumber, callerName, callerSocketId: socket.id, sdp });
   });
 
   socket.on('webrtc:video-answer', ({ targetSocketId, sdp }) => {
     io.to(targetSocketId).emit('webrtc:video-answer', { sdp, fromSocketId: socket.id });
   });
 
-  // ── WEBRTC SIGNALING ──
   socket.on('webrtc:offer', ({ targetSocketId, sdp, roomId }) => {
     io.to(targetSocketId).emit('webrtc:offer', { sdp, fromSocketId: socket.id, roomId });
   });
@@ -168,43 +149,36 @@ io.on('connection', (socket) => {
     io.to(targetSocketId).emit('webrtc:ice-candidate', { candidate, fromSocketId: socket.id });
   });
 
-  // ── MESSAGES ──
   socket.on('message:send', ({ senderNumber, senderName, text, time }) => {
-    const msg = { senderNumber, senderName, text, time };
-    messages.push(msg);
-    if (messages.length > 200) messages.shift();
-    io.emit('message:broadcast', msg);
+    io.emit('message:broadcast', { senderNumber, senderName, text, time });
   });
 
-  // ── DISCONNECT ──
   socket.on('disconnect', () => {
     const phoneNumber = socket.data.phoneNumber;
     if (phoneNumber) {
-      const user = users.get(phoneNumber);
-      if (user) { user.socketId = null; user.inCall = false; }
+      const u = users.get(phoneNumber);
+      if (u) { u.socketId = null; u.inCall = false; }
     }
-    rooms.forEach((room, roomId) => {
+    rooms.forEach((room) => {
       if (room.has(socket.id)) {
         room.delete(socket.id);
         room.forEach(sid => io.to(sid).emit('group:user-left', { socketId: socket.id }));
-        if (room.size === 0) rooms.delete(roomId);
       }
     });
     broadcastUsers();
   });
 });
 
-function setInCall(phoneNumber, val) {
-  const u = users.get(phoneNumber);
-  if (u) u.inCall = val;
+function setInCall(num, val) { const u = users.get(num); if (u) u.inCall = val; }
+function findNumBySocketId(sid) {
+  return [...users.entries()].find(([,v]) => v.socketId === sid)?.[0];
 }
-
 function broadcastUsers() {
   const list = [...users.entries()]
-    .filter(([, v]) => v.socketId)
+    .filter(([,v]) => v.socketId)
     .map(([phoneNumber, v]) => ({ phoneNumber, name: v.name, inCall: v.inCall }));
   io.emit('users:updated', list);
 }
 
-const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+const PORT = process.env.PORT || 8080;
+server.listen(PORT, () => console.log(`🚀 Server running on port ${PORT}`));
